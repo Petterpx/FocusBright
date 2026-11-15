@@ -13,6 +13,7 @@ final class StatusMenu: NSObject {
     /// 每块屏一个滑条，菜单每次展开时重建（屏幕可能刚插拔过）。
     private var displayItems: [NSMenuItem] = []
     private let displaysAnchor = NSMenuItem.separator()
+    private var menuIsOpen = false
 
     init(controller: BrightnessController) {
         self.controller = controller
@@ -25,6 +26,10 @@ final class StatusMenu: NSObject {
         controller.statusDidChange = { [weak self] status in
             DispatchQueue.main.async { self?.apply(status: status) }
         }
+        controller.displaysDidChange = { [weak self] in
+            guard let self, self.menuIsOpen else { return }
+            self.updateDisplayItems()
+        }
     }
 
     private func buildMenu() {
@@ -36,6 +41,9 @@ final class StatusMenu: NSObject {
         menu.addItem(displaysAnchor)
         // 屏幕滑条插在这里
         menu.addItem(.separator())
+        let detectItem = NSMenuItem(title: "重新检测显示器", action: #selector(detectDisplays), keyEquivalent: "")
+        detectItem.target = self
+        menu.addItem(detectItem)
 
         for mode in FollowMode.allCases {
             let item = NSMenuItem(title: Self.title(for: mode), action: #selector(selectFollowMode(_:)), keyEquivalent: "")
@@ -75,7 +83,9 @@ final class StatusMenu: NSObject {
         var index = menu.index(of: displaysAnchor) + 1
         for display in Displays.active() {
             let item = NSMenuItem()
-            if DisplayBrightness.canChange(display.id), let value = controller.brightness(for: display.id) {
+            item.representedObject = display.id
+            let state = controller.displayStates[display.id]
+            if state?.canChange == true, let value = state?.value {
                 item.view = DisplaySliderView(
                     title: display.name,
                     isTarget: display.id == target,
@@ -84,12 +94,33 @@ final class StatusMenu: NSObject {
                     self?.controller.setBrightness(newValue, for: display.id)
                 }
             } else {
-                item.title = "\(display.name)（不支持调节）"
+                item.title = "\(display.name)（\(state == nil ? "检测中…" : "无法调节")）"
                 item.isEnabled = false
             }
+            item.toolTip = state?.detail ?? "正在检测亮度控制能力"
             menu.insertItem(item, at: index)
             displayItems.append(item)
             index += 1
+        }
+    }
+
+    private func updateDisplayItems() {
+        let displays = Displays.active()
+        guard displayItems.count == displays.count else { return rebuildDisplayItems() }
+        for (item, display) in zip(displayItems, displays) {
+            let state = controller.displayStates[display.id]
+            guard item.representedObject as? CGDirectDisplayID == display.id,
+                  (item.view is DisplaySliderView) == (state?.canChange == true)
+            else { return rebuildDisplayItems() }
+        }
+        for (item, display) in zip(displayItems, displays) {
+            let state = controller.displayStates[display.id]
+            item.toolTip = state?.detail
+            if let value = state?.value, let view = item.view as? DisplaySliderView {
+                view.update(value: value)
+            } else {
+                item.title = "\(display.name)（\(state == nil ? "检测中…" : "无法调节")）"
+            }
         }
     }
 
@@ -104,9 +135,6 @@ final class StatusMenu: NSObject {
             symbol = "sun.min"
         case .needsPermission:
             statusLine.title = "需要「辅助功能」权限才能接管亮度键"
-            symbol = "sun.max.trianglebadge.exclamationmark"
-        case .unavailable:
-            statusLine.title = "这台 Mac 上读不到亮度接口"
             symbol = "sun.max.trianglebadge.exclamationmark"
         }
         permissionItem.isHidden = status != .needsPermission
@@ -169,6 +197,10 @@ final class StatusMenu: NSObject {
         NSWorkspace.shared.open(RuntimeLog.shared.fileURL)
     }
 
+    @objc private func detectDisplays() {
+        controller.refreshDisplays()
+    }
+
     @objc private func quit() {
         NSApp.terminate(nil)
     }
@@ -178,7 +210,16 @@ extension StatusMenu: NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard menu === self.menu else { return }
         rebuildDisplayItems()
+        controller.refreshBrightness()
         launchItem.state = LaunchAtLogin.isEnabled ? .on : .off
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        if menu === self.menu { menuIsOpen = true }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        if menu === self.menu { menuIsOpen = false }
     }
 }
 
@@ -186,6 +227,8 @@ extension StatusMenu: NSMenuDelegate {
 private final class DisplaySliderView: NSView {
     private let onChange: (Float) -> Void
     private let valueLabel = NSTextField(labelWithString: "")
+    private var slider: NSSlider!
+    private var lastInteraction = Date.distantPast
 
     init(title: String, isTarget: Bool, value: Float, onChange: @escaping (Float) -> Void) {
         self.onChange = onChange
@@ -203,7 +246,7 @@ private final class DisplaySliderView: NSView {
         valueLabel.frame = NSRect(x: 220, y: 24, width: 44, height: 18)
         addSubview(valueLabel)
 
-        let slider = NSSlider(value: Double(value), minValue: 0, maxValue: 1, target: self, action: #selector(sliderChanged(_:)))
+        slider = NSSlider(value: Double(value), minValue: 0, maxValue: 1, target: self, action: #selector(sliderChanged(_:)))
         slider.isContinuous = true
         slider.controlSize = .small
         slider.frame = NSRect(x: 20, y: 4, width: 244, height: 18)
@@ -214,9 +257,17 @@ private final class DisplaySliderView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     @objc private func sliderChanged(_ sender: NSSlider) {
+        lastInteraction = Date()
         let value = Float(sender.doubleValue)
         updateLabel(value)
         onChange(value)
+    }
+
+    func update(value: Float) {
+        // 拖动时保留鼠标位置，避免较早的硬件读回把滑块拉回去。
+        guard Date().timeIntervalSince(lastInteraction) > 0.5 else { return }
+        slider.floatValue = value
+        updateLabel(value)
     }
 
     private func updateLabel(_ value: Float) {

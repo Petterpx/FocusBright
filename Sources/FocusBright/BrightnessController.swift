@@ -9,17 +9,28 @@ final class BrightnessController {
         case running
         case paused
         case needsPermission
-        case unavailable
     }
 
     var statusDidChange: ((Status) -> Void)?
+    var displaysDidChange: (() -> Void)?
+    /// 主线程快照。事件回调和菜单只读这个缓存，绝不等待 DDC 通信。
+    private(set) var displayStates: [CGDirectDisplayID: DisplayBrightness.State] = [:]
 
     private let keyTap = BrightnessKeyTap()
     private let queue = DispatchQueue(label: "dev.petterp.FocusBright.brightness")
+    private let hardware = DisplayBrightness()
     /// 刚设过的值。连按时直接从这里接着算，不依赖读回来的值是否已经更新。只在 queue 上访问。
     private var recent: [CGDirectDisplayID: (value: Float, at: Date)] = [:]
     private static let recentWindow: TimeInterval = 1.5
     private var permissionTimer: Timer?
+    private var displayRefreshTimer: Timer?
+    private var wakeRefreshTimer: Timer?
+    private var observers: [NSObjectProtocol] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var generation = 0
+    private var connection = BrightnessConnection()
+    private var writeVersions: [CGDirectDisplayID: Int] = [:]
+    private var sliderWrites: [CGDirectDisplayID: DispatchWorkItem] = [:]
     /// 每块不支持的屏只记一次日志。
     private var loggedUnsupported: Set<CGDirectDisplayID> = []
 
@@ -34,10 +45,14 @@ final class BrightnessController {
         keyTap.handler = { [weak self] key, flags in
             self?.handleKey(key, flags: flags) ?? false
         }
-        guard DisplayBrightness.isAvailable else {
-            RuntimeLog.shared.write("DisplayServices unavailable")
-            status = .unavailable
-            return
+        refreshDisplays()
+        observers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.scheduleDisplayRefresh() })
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            workspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
+                forName: name, object: nil, queue: .main
+            ) { [weak self] _ in self?.scheduleDisplayRefresh() })
         }
         if !startTap(promptIfNeeded: true) {
             // 授权后不用重启：轮询到有权限就自己启动。
@@ -49,7 +64,16 @@ final class BrightnessController {
     }
 
     func stop() {
+        connection.invalidate()
+        generation += 1
         permissionTimer?.invalidate()
+        displayRefreshTimer?.invalidate()
+        wakeRefreshTimer?.invalidate()
+        observers.forEach(NotificationCenter.default.removeObserver)
+        workspaceObservers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
+        observers = []
+        workspaceObservers = []
+        sliderWrites.values.forEach { $0.cancel() }
         keyTap.stop()
     }
 
@@ -66,14 +90,101 @@ final class BrightnessController {
 
     /// 菜单里的滑条直接设某块屏的亮度。
     func setBrightness(_ value: Float, for id: CGDirectDisplayID) {
-        queue.async {
-            DisplayBrightness.set(id, value)
-            self.recent[id] = (value, Date())
+        guard value.isFinite, displayStates[id]?.canChange == true else { return }
+        let version = nextWriteVersion(id)
+        let generation = generation
+        let connection = connection
+        sliderWrites[id]?.cancel()
+        let work = DispatchWorkItem { [self] in
+            guard connection.isValid else { return }
+            let ok = hardware.set(id, value)
+            if ok { recent[id] = (value, Date()) }
+            else {
+                recent.removeValue(forKey: id)
+                RuntimeLog.shared.write("slider [\(id)] FAILED")
+            }
+            publishStates(generation: generation, display: id, writeVersion: version)
+        }
+        sliderWrites[id] = work
+        // 合并连续拖动，避免把慢速 DDC 队列塞满过时的位置。
+        queue.asyncAfter(deadline: .now() + 0.04, execute: work)
+    }
+
+    func refreshDisplays() {
+        displayRefreshTimer?.invalidate()
+        wakeRefreshTimer?.invalidate()
+        generation += 1
+        connection.invalidate()
+        connection = BrightnessConnection()
+        let generation = generation
+        let connection = connection
+        let displays = Displays.active()
+        sliderWrites.values.forEach { $0.cancel() }
+        sliderWrites = [:]
+        displayStates = [:]
+        loggedUnsupported = []
+        displaysDidChange?()
+        queue.async { [self] in
+            guard connection.isValid else { return }
+            recent = [:]
+            hardware.prepare(displays: displays)
+            for display in displays {
+                let state = hardware.states[display.id]
+                RuntimeLog.shared.write("display [\(display.name)] backend=\(state?.backend?.rawValue ?? "unavailable") \(state?.detail ?? "")")
+            }
+            publishStates(generation: generation)
         }
     }
 
-    func brightness(for id: CGDirectDisplayID) -> Float? {
-        queue.sync { currentBrightness(id) }
+    /// 菜单展开时异步读回实体按键等外部操作带来的变化。
+    func refreshBrightness() {
+        let generation = generation
+        let connection = connection
+        queue.async { [self] in
+            guard connection.isValid else { return }
+            hardware.refreshValues()
+            recent = [:]
+            publishStates(generation: generation)
+        }
+    }
+
+    private func scheduleDisplayRefresh() {
+        // 立即停用旧快照，等显示器完成握手再探测；睡醒较慢的屏幕再补一次。
+        generation += 1
+        connection.invalidate()
+        displayStates = [:]
+        displaysDidChange?()
+        displayRefreshTimer?.invalidate()
+        wakeRefreshTimer?.invalidate()
+        sliderWrites.values.forEach { $0.cancel() }
+        displayRefreshTimer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: false) { [weak self] _ in
+            self?.refreshDisplays()
+            self?.wakeRefreshTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: false) { [weak self] _ in
+                self?.refreshDisplays()
+            }
+        }
+    }
+
+    /// 在后台队列复制快照，再回主线程发布；旧连接的回调不能覆盖新连接。
+    private func publishStates(generation: Int, display: CGDirectDisplayID? = nil, writeVersion: Int? = nil) {
+        let states = hardware.states
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.generation == generation else { return }
+            if let display {
+                // 失败必须立即发布，即使队列后面还有更多旧按键。
+                guard states[display]?.canChange == false || self.writeVersions[display] == writeVersion else { return }
+                self.displayStates[display] = states[display]
+            } else {
+                self.displayStates = states
+            }
+            self.displaysDidChange?()
+        }
+    }
+
+    private func nextWriteVersion(_ id: CGDirectDisplayID) -> Int {
+        let version = (writeVersions[id] ?? 0) + 1
+        writeVersions[id] = version
+        return version
     }
 
     /// 当前按亮度键会调哪块屏。
@@ -109,20 +220,32 @@ final class BrightnessController {
         if option && !shift { return false }
 
         guard let target = targetDisplay(), !target.isBuiltin else { return false }
-        guard DisplayBrightness.canChange(target.id) else {
-            if loggedUnsupported.insert(target.id).inserted {
-                RuntimeLog.shared.write("display \(target.id) [\(target.name)] does not support DisplayServices brightness; passing key to system")
+        guard displayStates[target.id]?.canChange == true else {
+            if displayStates[target.id] != nil, loggedUnsupported.insert(target.id).inserted {
+                RuntimeLog.shared.write("display \(target.id) [\(target.name)] brightness unavailable; passing key to system")
             }
             return false
         }
 
         let up = key.key == .brightnessUp
         let fine = option && shift
+        let generation = generation
+        let connection = connection
+        let version = nextWriteVersion(target.id)
         queue.async {
-            guard let current = self.currentBrightness(target.id) else { return }
+            guard connection.isValid else { return }
+            guard self.hardware.states[target.id]?.canChange == true else { return }
+            guard let current = self.currentBrightness(target.id) else {
+                self.publishStates(generation: generation, display: target.id, writeVersion: version)
+                RuntimeLog.shared.write("read [\(target.name)] FAILED")
+                return
+            }
+            guard connection.isValid else { return }
             let next = BrightnessStep.next(from: current, up: up, fine: fine)
-            let ok = DisplayBrightness.set(target.id, next)
-            self.recent[target.id] = (next, Date())
+            let ok = self.hardware.set(target.id, next)
+            if ok { self.recent[target.id] = (next, Date()) }
+            else { self.recent.removeValue(forKey: target.id) }
+            self.publishStates(generation: generation, display: target.id, writeVersion: version)
             RuntimeLog.shared.write("\(up ? "up" : "down")\(fine ? " fine" : "") [\(target.name)] \(Self.percent(current)) -> \(Self.percent(next))\(ok ? "" : " FAILED")")
         }
         return true
@@ -133,10 +256,19 @@ final class BrightnessController {
         if let recent = recent[id], Date().timeIntervalSince(recent.at) < Self.recentWindow {
             return recent.value
         }
-        return DisplayBrightness.get(id)
+        return hardware.get(id)
     }
 
     static func percent(_ value: Float) -> String {
         "\(Int((value * 100).rounded()))%"
     }
+}
+
+/// 主线程在连接变化时失效；后台任务开始前检查，避免排队的旧按键写入新连接。
+private final class BrightnessConnection {
+    private let lock = NSLock()
+    private var valid = true
+
+    var isValid: Bool { lock.withLock { valid } }
+    func invalidate() { lock.withLock { valid = false } }
 }

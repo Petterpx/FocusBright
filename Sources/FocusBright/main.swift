@@ -3,11 +3,16 @@ import FocusBrightCore
 import Foundation
 
 if CommandLine.arguments.contains("--probe") {
-    print("DisplayServices available: \(DisplayBrightness.isAvailable)")
+    print("DisplayServices available: \(DisplayBrightness.nativeAvailable)")
+    let displays = Displays.active()
+    let hardware = DisplayBrightness()
+    hardware.prepare(displays: displays)
     print("displays:")
-    for d in Displays.active() {
-        let value = DisplayBrightness.get(d.id).map(BrightnessController.percent) ?? "n/a"
-        print("  [\(d.id)] \(d.name)  builtin=\(d.isBuiltin)  canChange=\(DisplayBrightness.canChange(d.id))  brightness=\(value)  frame=\(d.frame)")
+    for d in displays {
+        let state = hardware.states[d.id]
+        let value = state?.value.map(BrightnessController.percent) ?? "n/a"
+        print("  [\(d.id)] \(d.name)  builtin=\(d.isBuiltin)  backend=\(state?.backend?.rawValue ?? "unavailable")  brightness=\(value)  frame=\(d.frame)")
+        print("    \(state?.detail ?? "unknown")")
     }
     print("probing focus for 8s (500ms)...")
     let controller = BrightnessController()
