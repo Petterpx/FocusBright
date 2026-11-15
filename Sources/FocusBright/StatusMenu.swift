@@ -6,7 +6,8 @@ final class StatusMenu: NSObject {
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
     private let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let permissionItem = NSMenuItem(title: "打开「辅助功能」设置…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
+    private let permissionItem = NSMenuItem(title: "权限设置…", action: #selector(openPermissionSetup), keyEquivalent: "")
+    var showPermissionSetup: (() -> Void)?
     private let pauseItem = NSMenuItem(title: "暂停接管亮度键", action: #selector(togglePause), keyEquivalent: "")
     private let launchItem = NSMenuItem(title: "开机启动", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
     private let followMenu = NSMenu()
@@ -23,9 +24,6 @@ final class StatusMenu: NSObject {
         buildMenu()
         statusItem.menu = menu
         apply(status: controller.status)
-        controller.statusDidChange = { [weak self] status in
-            DispatchQueue.main.async { self?.apply(status: status) }
-        }
         controller.displaysDidChange = { [weak self] in
             guard let self, self.menuIsOpen else { return }
             self.updateDisplayItems()
@@ -124,7 +122,7 @@ final class StatusMenu: NSObject {
         }
     }
 
-    private func apply(status: BrightnessController.Status) {
+    func apply(status: BrightnessController.Status) {
         let symbol: String
         switch status {
         case .running:
@@ -133,11 +131,14 @@ final class StatusMenu: NSObject {
         case .paused:
             statusLine.title = "已暂停 · 亮度键交给系统"
             symbol = "sun.min"
+        case .keyTapUnavailable:
+            statusLine.title = "已授权 · 亮度键监听未启动"
+            symbol = "sun.max.trianglebadge.exclamationmark"
         case .needsPermission:
             statusLine.title = "需要「辅助功能」权限才能接管亮度键"
             symbol = "sun.max.trianglebadge.exclamationmark"
         }
-        permissionItem.isHidden = status != .needsPermission
+        permissionItem.isHidden = false
         let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
         let image = (NSImage(systemSymbolName: symbol, accessibilityDescription: "FocusBright")
             ?? NSImage(systemSymbolName: "sun.max.fill", accessibilityDescription: "FocusBright"))?
@@ -173,10 +174,8 @@ final class StatusMenu: NSObject {
         pauseItem.state = paused ? .on : .off
     }
 
-    @objc private func openAccessibilitySettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
-        }
+    @objc private func openPermissionSetup() {
+        showPermissionSetup?()
     }
 
     @objc private func toggleLaunchAtLogin() {

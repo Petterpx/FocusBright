@@ -5,11 +5,7 @@ import FocusBrightCore
 /// 把亮度键转给焦点所在的屏幕。
 /// 焦点在 MacBook 自带屏时不拦截，交给系统处理（保留系统自己的亮度提示）。
 final class BrightnessController {
-    enum Status {
-        case running
-        case paused
-        case needsPermission
-    }
+    typealias Status = BrightnessPermissionStatus
 
     var statusDidChange: ((Status) -> Void)?
     var displaysDidChange: (() -> Void)?
@@ -17,6 +13,28 @@ final class BrightnessController {
     private(set) var displayStates: [CGDirectDisplayID: DisplayBrightness.State] = [:]
 
     private let keyTap = BrightnessKeyTap()
+    private lazy var permissionMonitor: BrightnessPermissionMonitor = {
+        let monitor = BrightnessPermissionMonitor(
+            isTrusted: { prompt in
+                AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": prompt] as CFDictionary)
+            },
+            isListening: { [weak self] in self?.keyTap.isRunning == true },
+            startListening: { [weak self] in
+                guard let self, self.keyTap.start() else { return false }
+                RuntimeLog.shared.write("key tap started")
+                return true
+            },
+            stopListening: { [weak self] in
+                self?.keyTap.stop()
+                RuntimeLog.shared.write("accessibility permission lost; key tap stopped")
+            }
+        )
+        monitor.statusDidChange = { [weak self] status in
+            if status == .keyTapUnavailable { RuntimeLog.shared.write("accessibility granted, but key tap could not start") }
+            self?.statusDidChange?(status)
+        }
+        return monitor
+    }()
     private let queue = DispatchQueue(label: "dev.petterp.FocusBright.brightness")
     private let hardware = DisplayBrightness()
     /// 刚设过的值。连按时直接从这里接着算，不依赖读回来的值是否已经更新。只在 queue 上访问。
@@ -34,9 +52,7 @@ final class BrightnessController {
     /// 每块不支持的屏只记一次日志。
     private var loggedUnsupported: Set<CGDirectDisplayID> = []
 
-    private(set) var status: Status = .needsPermission {
-        didSet { if status != oldValue { statusDidChange?(status) } }
-    }
+    var status: Status { permissionMonitor.status }
 
     var isPaused: Bool { Settings.shared.paused }
     var followMode: FollowMode { Settings.shared.followMode }
@@ -54,13 +70,15 @@ final class BrightnessController {
                 forName: name, object: nil, queue: .main
             ) { [weak self] _ in self?.scheduleDisplayRefresh() })
         }
-        if !startTap(promptIfNeeded: true) {
-            // 授权后不用重启：轮询到有权限就自己启动。
-            permissionTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] timer in
-                guard let self else { return timer.invalidate() }
-                if self.startTap(promptIfNeeded: false) { timer.invalidate() }
-            }
+        refreshPermission()
+        // 授权和撤销都能动态发现；只有用户主动点击授权按钮才弹系统提示。
+        permissionTimer?.invalidate()
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] timer in
+            guard let self else { return timer.invalidate() }
+            self.refreshPermission()
         }
+        RunLoop.main.add(timer, forMode: .common)
+        permissionTimer = timer
     }
 
     func stop() {
@@ -80,7 +98,7 @@ final class BrightnessController {
     func setPaused(_ paused: Bool) {
         Settings.shared.paused = paused
         RuntimeLog.shared.write(paused ? "paused" : "resumed")
-        if keyTap.isRunning { status = paused ? .paused : .running }
+        refreshPermission()
     }
 
     func setFollowMode(_ mode: FollowMode) {
@@ -200,15 +218,8 @@ final class BrightnessController {
         return displays.first { $0.id == id }
     }
 
-    private func startTap(promptIfNeeded: Bool) -> Bool {
-        let options = ["AXTrustedCheckOptionPrompt": promptIfNeeded] as CFDictionary
-        guard AXIsProcessTrustedWithOptions(options), keyTap.start() else {
-            status = .needsPermission
-            return false
-        }
-        RuntimeLog.shared.write("key tap started")
-        status = isPaused ? .paused : .running
-        return true
+    func refreshPermission(promptIfNeeded: Bool = false) {
+        permissionMonitor.refresh(isPaused: isPaused, promptIfNeeded: promptIfNeeded)
     }
 
     /// 在事件回调里（主线程）同步判断要不要接管；真正读写亮度丢到后台队列，避免卡住键盘事件。
